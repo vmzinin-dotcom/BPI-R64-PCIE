@@ -1,1 +1,109 @@
-
+shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v25.12.6 https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          patchdir=target/linux/mediatek/patches-6.12
+          test -d "$patchdir"
+          cat > "$patchdir/999-01-r64-pcie-link-timeout-v1.0.patch" <<'PATCH1'
+          Subject: [EXPERIMENTAL] PCI: mediatek: allow BPI-R64 15 seconds to train link
+          
+          --- a/drivers/pci/controller/pcie-mediatek.c
+          +++ b/drivers/pci/controller/pcie-mediatek.c
+          @@ -19,6 +19,7 @@
+           #include <linux/mfd/syscon.h>
+           #include <linux/msi.h>
+           #include <linux/module.h>
+          +#include <linux/of.h>
+           #include <linux/of_address.h>
+           #include <linux/of_pci.h>
+           #include <linux/of_platform.h>
+          @@ -730,10 +731,18 @@
+           	if (soc->quirks & MTK_PCIE_FIX_DEVICE_ID)
+           		writew(soc->device_id, port->base + PCIE_CONF_DEVICE_ID);
+           
+          -	/* 100ms timeout value should be enough for Gen1/2 training */
+          -	err = readl_poll_timeout(port->base + PCIE_LINK_STATUS_V2, val,
+          -				 !!(val & PCIE_PORT_LINKUP_V2), 20,
+          -				 100 * USEC_PER_MSEC);
+          +	/* BPI-R64 experiment: allow slow cellular endpoints to train. */
+          +	if (of_machine_is_compatible("bananapi,bpi-r64")) {
+          +		dev_info(pcie->dev, "R64 PCIe experiment: port%d link wait 15000 ms\n",
+          +			 port->slot);
+          +		err = readl_poll_timeout(port->base + PCIE_LINK_STATUS_V2, val,
+          +					 !!(val & PCIE_PORT_LINKUP_V2), 1000,
+          +					 15000 * USEC_PER_MSEC);
+          +	} else {
+          +		err = readl_poll_timeout(port->base + PCIE_LINK_STATUS_V2, val,
+          +					 !!(val & PCIE_PORT_LINKUP_V2), 20,
+          +					 100 * USEC_PER_MSEC);
+          +	}
+           	if (err)
+           		return -ETIMEDOUT;
+           
+          PATCH1
+          if [ "$MODE" = reset ]; then
+          cat > "$patchdir/999-02-r64-pcie-reset-hold-v1.0.patch" <<'PATCH2'
+          Subject: [EXPERIMENTAL] PCI: mediatek: extend BPI-R64 reset hold to 12 seconds
+          
+          --- a/drivers/pci/controller/pcie-mediatek.c
+          +++ b/drivers/pci/controller/pcie-mediatek.c
+          @@ -711,7 +711,14 @@
+           	 */
+           	writel(PCIE_LINKDOWN_RST_EN, port->base + PCIE_RST_CTRL);
+           
+          -	msleep(PCIE_T_PVPERL_MS);
+          +	/* Optional experiment: delay reset release for a slow endpoint. */
+          +	if (of_machine_is_compatible("bananapi,bpi-r64")) {
+          +		dev_info(pcie->dev, "R64 PCIe experiment: port%d reset hold 12000 ms\n",
+          +			 port->slot);
+          +		msleep(12000);
+          +	} else {
+          +		msleep(PCIE_T_PVPERL_MS);
+          +	}
+           
+           	/* De-assert PHY, PE, PIPE, MAC and configuration reset	*/
+           	val = readl(port->base + PCIE_RST_CTRL);
+          PATCH2
+          fi
+          # Pin the same feeds as the official 25.12.6 release.
+          curl -fL --retry 3 https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/mt7622/feeds.buildinfo -o feeds.conf
+          echo '037f68494e8cf059f7cb49dbce7e0f73a3da4db1e73b2b8b7477ff2d2676f40b  feeds.conf' | sha256sum -c
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat > .config <<'CONFIG'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_mt7622=y
+          CONFIG_TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_pciutils=y
+          CONFIG_PACKAGE_kmod-mhi-pci-generic=y
+          CONFIG_PACKAGE_kmod-mhi-wwan-ctrl=y
+          CONFIG_PACKAGE_kmod-mhi-wwan-mbim=y
+          CONFIG_PACKAGE_kmod-mhi-net=y
+          CONFIG_PACKAGE_umbim=y
+          CONFIG
+          make defconfig
+          for sym in TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64 PACKAGE_luci PACKAGE_pciutils PACKAGE_kmod-mhi-pci-generic PACKAGE_kmod-mhi-wwan-ctrl PACKAGE_kmod-mhi-wwan-mbim PACKAGE_kmod-mhi-net PACKAGE_umbim; do
+            grep -Fxq "CONFIG_${sym}=y" .config || { echo "Missing config: $sym"; exit 1; }
+          done
+          make -j"$(nproc)" download
+          make -j"$(nproc)" V=s
+          out=bin/targets/mediatek/mt7622
+          mkdir -p ../firmware
+          cp "$out"/*bananapi_bpi-r64*sdcard.img.gz ../firmware/
+          cp "$out"/*bananapi_bpi-r64*sysupgrade.itb ../firmware/
+          cp .config ../firmware/build.config
+          cp feeds.conf ../firmware/feeds.conf
+          cd ../firmware
+          sha256sum *.img.gz *.itb > SHA256SUMS
+      - name: Upload firmware
+        uses: actions/upload-artifact@v6
+        with:
+          name: BPI-R64-EM120R-GL-v1.0-${{ inputs.mode || 'timeout' }}
+          path: firmware/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
