@@ -1,4 +1,36 @@
-shell: bash
+# Experimental BPI-R64 PCIe fix v1.0; no confirmed hardware fix yet.
+name: BPI-R64 EM120R-GL v1.0
+'on':
+  push:
+    paths:
+      - '.github/workflows/build-r64.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'timeout only, or timeout and reset hold'
+        type: choice
+        options: [timeout, reset]
+        default: timeout
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      MODE: ${{ inputs.mode || 'timeout' }}
+    steps:
+      - name: Prepare hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These are preinstalled SDKs on the disposable GitHub-hosted runner.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl ccache zstd patch subversion libelf-dev
+          df -h
+      - name: Build firmware
+        shell: bash
         run: |
           set -euo pipefail
           git clone --depth 1 --branch v25.12.6 https://github.com/openwrt/openwrt.git openwrt
@@ -62,48 +94,3 @@ shell: bash
           +		msleep(PCIE_T_PVPERL_MS);
           +	}
            
-           	/* De-assert PHY, PE, PIPE, MAC and configuration reset	*/
-           	val = readl(port->base + PCIE_RST_CTRL);
-          PATCH2
-          fi
-          # Pin the same feeds as the official 25.12.6 release.
-          curl -fL --retry 3 https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/mt7622/feeds.buildinfo -o feeds.conf
-          echo '037f68494e8cf059f7cb49dbce7e0f73a3da4db1e73b2b8b7477ff2d2676f40b  feeds.conf' | sha256sum -c
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-          cat > .config <<'CONFIG'
-          CONFIG_TARGET_mediatek=y
-          CONFIG_TARGET_mediatek_mt7622=y
-          CONFIG_TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_pciutils=y
-          CONFIG_PACKAGE_kmod-mhi-pci-generic=y
-          CONFIG_PACKAGE_kmod-mhi-wwan-ctrl=y
-          CONFIG_PACKAGE_kmod-mhi-wwan-mbim=y
-          CONFIG_PACKAGE_kmod-mhi-net=y
-          CONFIG_PACKAGE_umbim=y
-          CONFIG
-          make defconfig
-          for sym in TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64 PACKAGE_luci PACKAGE_pciutils PACKAGE_kmod-mhi-pci-generic PACKAGE_kmod-mhi-wwan-ctrl PACKAGE_kmod-mhi-wwan-mbim PACKAGE_kmod-mhi-net PACKAGE_umbim; do
-            grep -Fxq "CONFIG_${sym}=y" .config || { echo "Missing config: $sym"; exit 1; }
-          done
-          make -j"$(nproc)" download
-          make -j"$(nproc)" V=s
-          out=bin/targets/mediatek/mt7622
-          mkdir -p ../firmware
-          cp "$out"/*bananapi_bpi-r64*sdcard.img.gz ../firmware/
-          cp "$out"/*bananapi_bpi-r64*sysupgrade.itb ../firmware/
-          cp .config ../firmware/build.config
-          cp feeds.conf ../firmware/feeds.conf
-          cd ../firmware
-          sha256sum *.img.gz *.itb > SHA256SUMS
-      - name: Upload firmware
-        uses: actions/upload-artifact@v6
-        with:
-          name: BPI-R64-EM120R-GL-v1.0-${{ inputs.mode || 'timeout' }}
-          path: firmware/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
