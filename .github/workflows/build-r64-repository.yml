@@ -1,5 +1,5 @@
-# BPI-R64 unified firmware: native EM120R-GL MBIM, Russian LuCI, RTL8852BE AP.
-name: BPI-R64 Unified v1.5 + APK repository
+# BPI-R64: native EM120R-GL MBIM + RM520N-GLAP via QModem vendor PCIe MHI.
+name: BPI-R64 Unified v1.6 + APK repository
 'on':
   push:
     branches: [main]
@@ -146,10 +146,157 @@ jobs:
            
            	mhi_unregister_controller(mhi_cntrl);
           PATCH3
+          cat > "$patchdir/999-04-r64-rm520-vendor-driver.patch" <<'RM520_DISPATCH'
+          --- a/drivers/bus/mhi/host/pci_generic.c
+          +++ b/drivers/bus/mhi/host/pci_generic.c
+          @@ -1171,6 +1171,14 @@
+           	struct mhi_controller *mhi_cntrl;
+           	int err;
+           
+          +	/* On BPI-R64 QModem's vendor MHI handles the RM520N-GLAP. */
+          +	if (of_machine_is_compatible("bananapi,bpi-r64") &&
+          +	    ((pdev->vendor == PCI_VENDOR_ID_QUECTEL && pdev->device == 0x1004) ||
+          +	     (pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0308 &&
+          +	      pdev->subsystem_vendor == PCI_VENDOR_ID_QCOM &&
+          +	      pdev->subsystem_device == 0x5201)))
+          +		return -ENODEV;
+          +
+           	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
+           
+           	/* mhi_pdev.mhi_cntrl must be zero-initialized */
+          RM520_DISPATCH
           # Pin the same feeds as the official 25.12.6 release.
           curl -fL --retry 3 https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/mt7622/feeds.buildinfo -o feeds.conf
           echo '037f68494e8cf059f7cb49dbce7e0f73a3da4db1e73b2b8b7477ff2d2676f40b  feeds.conf' | sha256sum -c
+          printf '%s\n' 'src-git-full qmodem https://github.com/FUjr/QModem.git^cf4185da37e4b4c55d91508b359baaccb0ed8a86' >> feeds.conf
           ./scripts/feeds update -a
+          test "$(git -C feeds/qmodem rev-parse HEAD)" = cf4185da37e4b4c55d91508b359baaccb0ed8a86
+          patch -d feeds/qmodem -p1 <<'RM520_VENDOR'
+          --- a/driver/quectel_MHI/src/controllers/mhi_qti.c
+          +++ b/driver/quectel_MHI/src/controllers/mhi_qti.c
+          @@ -1061,20 +1061,9 @@
+           };
+           
+           static struct pci_device_id mhi_pcie_device_id[] = {
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0303)},
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0304)}, //SDX20
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0305)}, //SDX24
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0306)}, //SDX55
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0308)}, //SDX62
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x011a)}, //SDX35
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, 0x0309)}, //SDX7X
+          -	{PCI_DEVICE(0x105b, 0xe0f5)}, //FOXCONN SDX6X
+          -	{PCI_DEVICE(0x1eac, 0x1001)}, //EM120
+          -	{PCI_DEVICE(0x1eac, 0x1002)}, //EM160
+          -	{PCI_DEVICE(0x1eac, 0x1004)}, //RM520
+          -	{PCI_DEVICE(0x1eac, 0x100b)}, //RM255
+          -	{PCI_DEVICE(0x03f0, 0x0a6c)}, //T99W175 (sdx55), HP variant
+          -	{PCI_DEVICE(MHI_PCIE_VENDOR_ID, MHI_PCIE_DEBUG_ID)},
+          +	/* BPI-R64: RM520N only; EM120R remains on native MBIM. */
+          +	{PCI_DEVICE(0x1eac, 0x1004)},
+          +	{PCI_DEVICE_SUB(MHI_PCIE_VENDOR_ID, 0x0308, 0x17cb, 0x5201)},
+           	{0},
+           };
+           
+          RM520_VENDOR
+          patch -d feeds/qmodem -p1 <<'RM520_CA'
+          --- a/application/qmodem/files/usr/share/qmodem/vendor/quectel.sh
+          +++ b/application/qmodem/files/usr/share/qmodem/vendor/quectel.sh
+          @@ -1522,6 +1522,7 @@
+           #小区信息
+           cell_info()
+           {
+          +    local ca_response="" network_mode=""
+               m_debug  "Quectel cell info"
+           
+               response=$(cmd_qeng_servingcell "$at_port")
+          @@ -1739,6 +1740,27 @@
+                   add_plain_info_entry "Compression Mode" "$wcdma_com_mod" "Compression Mode"
+                   ;;
+               esac
+          +
+          +    # Render every PCC/SCC from the same AT command path as QModem.
+          +    # No second daemon, direct serial port access or modem configuration writes.
+          +    case "$network_mode" in
+          +        "NR5G-SA Mode"*) ;;
+          +        "LTE Mode"|"EN-DC Mode")
+          +            ca_response=$(cmd_qcainfo "$at_port")
+          +            ;;
+          +        *) return 0 ;;
+          +    esac
+          +    local ca_rows ca_key ca_value
+          +    ca_rows=$(printf '%s\n' "$ca_response" | awk -f "${QMODEM_HOME:-/usr/share/qmodem}/r64-ca-info.awk")
+          +    class="Агрегация частот"
+          +    extra_info=""
+          +    while IFS='|' read -r ca_key ca_value; do
+          +        [ -n "$ca_key" ] || continue
+          +        add_plain_info_entry "$ca_key" "$ca_value" "$ca_key"
+          +    done <<EOF_R64_CA
+          +$ca_rows
+          +EOF_R64_CA
+          +    return 0
+           }
+           
+           get_current_band()
+          RM520_CA
+          cat > feeds/qmodem/application/qmodem/files/usr/share/qmodem/r64-ca-info.awk <<'CA_AWK'
+          # Quectel RM5x0N QCAINFO response, LTE and NR, without changing radio config.
+          # Emit one display row per carrier. Fields absent from the modem reply are omitted.
+          BEGIN {
+           FS=","
+           split("5 10 15 20 25 30 40 50 60 70 80 90 100 200 400 35 45", a, " ")
+           for (i=1;i<=17;i++) nr[i-1]=a[i]
+           lte[6]="1.4"; lte[15]=3; lte[25]=5; lte[50]=10; lte[75]=15; lte[100]=20
+           state[0]="не настроена"; state[1]="настроена, не активна"; state[2]="активна"
+          }
+          function integer(v) {return v ~ /^-?[0-9]+$/}
+          function label(v) {return v in state ? state[v] : "состояние не указано"}
+          function metric(name,v,lo,hi,unit) {return integer(v)&&v>=lo&&v<=hi ? " · " name " " v " " unit : ""}
+          {
+           gsub(/\r|"/,""); sub(/^[[:space:]]*/,"")
+           if ($0=="OK") ok=1
+           if ($0 ~ /^(ERROR|\+CME ERROR)/) err=1
+           if ($0 !~ /^\+QCAINFO:/) next
+           sub(/^\+QCAINFO:[[:space:]]*/,"")
+           for(i=1;i<=NF;i++){gsub(/^[[:space:]]+|[[:space:]]+$/,"",$i)}
+           if(($1!="PCC"&&$1!="SCC")||!integer($2))next
+           role=$1
+           if($4 ~ /^LTE BAND [0-9]+$/) {
+             band=$4; sub(/^LTE BAND /,"B",band); bw=($3 in lte?lte[$3]:"")
+             desc="LTE " band
+             pci=$6
+             status=(role=="SCC"?label($5):($5==1?"домашняя сеть":($5==5?"роуминг":"статус " $5)))
+             desc=desc " · EARFCN " $2
+             sig=metric("RSRP",$7,-160,-30,"дБм") metric("RSRQ",$8,-43,20,"дБ") metric("RSSI",$9,-125,-20,"дБм") metric("SNR",$10,-10,30,"дБ")
+             if(NF>=13 && $11==1 && $12 in lte) sig=sig " · UL " lte[$12] " МГц"
+           } else if ($4 ~ /^NR5G BAND [0-9]+$/) {
+             band=$4; sub(/^NR5G BAND /,"n",band); bw=($3 in nr?nr[$3]:"")
+             desc="5G " band " · NR-ARFCN " $2
+             full=(role=="SCC"&&NF>=9&&$5~/^[012]$/)
+             pci=(full?$6:$5); status=(full?label($5):""); ofs=(full?10:6)
+             sig=metric("RSRP",$ofs,-140,-44,"дБм") metric("RSRQ",$(ofs+1),-43,20,"дБ")
+             if(integer($(ofs+2))&&$(ofs+2)>=-2300&&$(ofs+2)<=4000) sig=sig sprintf(" · SNR %.2f дБ",$(ofs+2)/100)
+             if(full && $7==1 && $8 in nr) sig=sig " · UL " nr[$8] " МГц"
+           } else next
+           if(integer(pci)&&pci>=0&&pci<=1007) desc=desc " · PCI " pci
+           if(bw!="") desc=desc " · DL " bw " МГц"
+           if(status!="") desc=desc " · " status
+           desc=desc sig
+           if(role=="PCC") key=sprintf("PCC %d",++primary); else key=sprintf("SCC %d",++secondary)
+           print key "|" desc
+           count++
+          }
+          END {
+           if(!count) print "Состояние|" (ok&&!err?"Модем не сообщил несущие (нет активной агрегации или RRC idle)":"Нет данных AT+QCAINFO")
+          }
+          CA_AWK
+          # Vendor MHI is a single module. Its private symbols never collide with upstream MHI.
+          grep -Fq '#define EXPORT_SYMBOL(sym)' feeds/qmodem/driver/quectel_MHI/src/core/mhi_internal.h
+          sed -i 's/^PKG_RELEASE:=1$/PKG_RELEASE:=2/' feeds/qmodem/driver/quectel_MHI/Makefile
+          sed -i 's/^PKG_RELEASE:=$(QMODEM_RELEASE)$/PKG_RELEASE:=99/' feeds/qmodem/application/qmodem/Makefile
+          grep -Fxq 'PKG_RELEASE:=2' feeds/qmodem/driver/quectel_MHI/Makefile
+          grep -Fxq 'PKG_RELEASE:=99' feeds/qmodem/application/qmodem/Makefile
+          sh -n feeds/qmodem/application/qmodem/files/usr/share/qmodem/vendor/quectel.sh
           ./scripts/feeds install -a
           # Self-contained LuCI application and startup service.
           mkdir -p package/local
@@ -795,12 +942,13 @@ jobs:
            	local param="$1"
            	local canaryDomains
            	local _error=
-          @@ -465,6 +486,12 @@
+          @@ -465,6 +486,13 @@
            			wan6="${wan6:-wan6}"
            		fi
            		output "Setting trigger${wan6:+s} for $wan ${wan6:+${wan6} }"
           +		if [ "$(uci -q get https-dns-proxy.config.r64_doh_fallback)" = 1 ] &&
           +		   [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = bananapi,bpi-r64 ]; then
+          +			procd_add_raw_trigger "interface.*.up" 5000 "/etc/init.d/${packageName}" reload 'on_interface_up'
           +			for i in lte_4 lte_6; do
           +				[ "$i" = "$wan" ] || [ "$i" = "$wan6" ] || procd_add_interface_trigger "interface.*" "$i" "/etc/init.d/${packageName}" reload 'on_interface_trigger'
           +			done
@@ -808,7 +956,7 @@ jobs:
            		for i in $wan $wan6; do
            			procd_add_interface_trigger "interface.*" "$i" "/etc/init.d/${packageName}" reload 'on_interface_trigger' && output_ok || output_fail
            		done
-          @@ -503,7 +530,9 @@
+          @@ -503,7 +531,9 @@
            				0.0.0.0|::ffff:0.0.0.0) address='127.0.0.1';;
            				::) address='::1';;
            			esac
@@ -819,7 +967,7 @@ jobs:
            			uci_add_list_if_new 'dhcp' "$cfg" 'doh_server' "${address}#${port}"
            		;;
            		remove)
-          @@ -530,6 +559,10 @@
+          @@ -530,6 +560,10 @@
            			else
            				uci_set 'dhcp' "$cfg" 'doh_backup_noresolv' "$(uci_get 'dhcp' "$cfg" noresolv)"
            			fi
@@ -830,7 +978,7 @@ jobs:
            			uci_set 'dhcp' "$cfg" 'noresolv' 1
            		fi
            		if [ -z "$(uci_get 'dhcp' "$cfg" 'doh_backup_server')" ]; then
-          @@ -538,10 +571,30 @@
+          @@ -538,10 +572,30 @@
            			fi
            			for i in $(uci_get 'dhcp' "$cfg" 'server'); do
            				uci_add_list 'dhcp' "$cfg" 'doh_backup_server' "$i"
@@ -913,6 +1061,15 @@ jobs:
           CONFIG_PACKAGE_mbim-utils=y
           CONFIG_PACKAGE_luci-proto-mbim=y
           CONFIG_PACKAGE_luci-app-em120=y
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+          CONFIG_PACKAGE_kmod-pcie_mhi=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_generic-qmi-wwan=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT=y
+          CONFIG_PACKAGE_qmodem_VENDOR_MHI_PCIe_DRIVER=y
+          CONFIG_PACKAGE_tom_modem_EARLY_RETURN=y
+          CONFIG_PACKAGE_tom_modem_ENABLE_UBUS_DAEMON=y
           CONFIG_PACKAGE_luci-i18n-base-ru=y
           CONFIG_PACKAGE_https-dns-proxy=y
           CONFIG_PACKAGE_b4=y
@@ -939,9 +1096,11 @@ jobs:
           CONFIG_PACKAGE_wireless-regdb=y
           CONFIG
           make defconfig
-          for sym in TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64 PACKAGE_luci PACKAGE_pciutils PACKAGE_kmod-mhi-pci-generic PACKAGE_kmod-mhi-wwan-ctrl PACKAGE_kmod-mhi-wwan-mbim PACKAGE_kmod-mhi-net PACKAGE_umbim PACKAGE_mbim-utils PACKAGE_luci-proto-mbim PACKAGE_luci-app-em120 PACKAGE_luci-i18n-base-ru PACKAGE_b4 PACKAGE_https-dns-proxy PACKAGE_luci-app-https-dns-proxy PACKAGE_luci-i18n-https-dns-proxy-ru PACKAGE_wget-ssl PACKAGE_curl PACKAGE_kmod-nft-queue PACKAGE_kmod-nft-nat PACKAGE_kmod-nft-compat PACKAGE_kmod-nf-conntrack PACKAGE_kmod-nf-conntrack-netlink PACKAGE_jq PACKAGE_kmod-nft-tproxy PACKAGE_kmod-nft-socket PACKAGE_kmod-tun PACKAGE_kmod-ipt-nat PACKAGE_iperf3 PACKAGE_luci-i18n-package-manager-ru PACKAGE_kmod-rtw89-8852be PACKAGE_rtl8852be-firmware PACKAGE_wpad-basic-mbedtls PACKAGE_iw PACKAGE_wireless-regdb; do
+          for sym in TARGET_mediatek_mt7622_DEVICE_bananapi_bpi-r64 PACKAGE_luci PACKAGE_pciutils PACKAGE_kmod-mhi-pci-generic PACKAGE_kmod-mhi-wwan-ctrl PACKAGE_kmod-mhi-wwan-mbim PACKAGE_kmod-mhi-net PACKAGE_umbim PACKAGE_mbim-utils PACKAGE_luci-proto-mbim PACKAGE_luci-app-em120 PACKAGE_qmodem PACKAGE_luci-app-qmodem-next PACKAGE_kmod-pcie_mhi PACKAGE_kmod-usb-net-qmi-wwan PACKAGE_qmodem_INCLUDE_generic-qmi-wwan PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT PACKAGE_qmodem_VENDOR_MHI_PCIe_DRIVER PACKAGE_tom_modem_EARLY_RETURN PACKAGE_tom_modem_ENABLE_UBUS_DAEMON PACKAGE_luci-i18n-base-ru PACKAGE_b4 PACKAGE_https-dns-proxy PACKAGE_luci-app-https-dns-proxy PACKAGE_luci-i18n-https-dns-proxy-ru PACKAGE_wget-ssl PACKAGE_curl PACKAGE_kmod-nft-queue PACKAGE_kmod-nft-nat PACKAGE_kmod-nft-compat PACKAGE_kmod-nf-conntrack PACKAGE_kmod-nf-conntrack-netlink PACKAGE_jq PACKAGE_kmod-nft-tproxy PACKAGE_kmod-nft-socket PACKAGE_kmod-tun PACKAGE_kmod-ipt-nat PACKAGE_iperf3 PACKAGE_luci-i18n-package-manager-ru PACKAGE_kmod-rtw89-8852be PACKAGE_rtl8852be-firmware PACKAGE_wpad-basic-mbedtls PACKAGE_iw PACKAGE_wireless-regdb; do
             grep -Fxq "CONFIG_${sym}=y" .config || { echo "Missing config: $sym"; exit 1; }
           done
+          ! grep -Fxq 'CONFIG_PACKAGE_luci-app-qmodem=y' .config
+          ! grep -Fxq 'CONFIG_PACKAGE_qmodem_GENERIC_MHI_PCIe_DRIVER=y' .config
           grep -Fxq 'CONFIG_ALL_KMODS=y' .config
           grep -Fxq 'CONFIG_ALL_NONSHARED=y' .config
           grep -Fxq 'CONFIG_SIGNED_PACKAGES=y' .config
@@ -957,11 +1116,14 @@ jobs:
           if [ "${#manifests[@]}" -eq 0 ]; then manifests=("$out"/*.manifest); fi
           test "${#manifests[@]}" -gt 0
           cp "${manifests[0]}" ../firmware/packages.manifest
-          for pkg in luci pciutils kmod-mhi-pci-generic kmod-mhi-wwan-ctrl kmod-mhi-wwan-mbim kmod-mhi-net umbim mbim-utils luci-proto-mbim luci-app-em120 luci-i18n-base-ru b4 https-dns-proxy luci-app-https-dns-proxy luci-i18n-https-dns-proxy-ru wget-ssl curl kmod-nft-queue kmod-nft-nat kmod-nft-compat kmod-nf-conntrack kmod-nf-conntrack-netlink jq kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-ipt-nat iperf3 luci-i18n-package-manager-ru kmod-rtw89-8852be rtl8852be-firmware wpad-basic-mbedtls iw wireless-regdb; do
+          for pkg in luci pciutils kmod-mhi-pci-generic kmod-mhi-wwan-ctrl kmod-mhi-wwan-mbim kmod-mhi-net umbim mbim-utils luci-proto-mbim luci-app-em120 qmodem luci-app-qmodem-next kmod-pcie_mhi kmod-usb-net-qmi-wwan luci-i18n-base-ru b4 https-dns-proxy luci-app-https-dns-proxy luci-i18n-https-dns-proxy-ru wget-ssl curl kmod-nft-queue kmod-nft-nat kmod-nft-compat kmod-nf-conntrack kmod-nf-conntrack-netlink jq kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-ipt-nat iperf3 luci-i18n-package-manager-ru kmod-rtw89-8852be rtl8852be-firmware wpad-basic-mbedtls iw wireless-regdb; do
             awk '{print $1}' ../firmware/packages.manifest | grep -Fx "$pkg" >/dev/null || { echo "Package missing from image: $pkg"; exit 1; }
           done
           cp .config ../firmware/build.config
           cp feeds.conf ../firmware/feeds.conf
+          git -C feeds/qmodem rev-parse HEAD > ../firmware/qmodem-commit.txt
+          git -C feeds/qmodem diff > ../firmware/qmodem-r64.patch
+          cp feeds/qmodem/application/qmodem/files/usr/share/qmodem/r64-ca-info.awk ../firmware/ca-info.awk
           # Collect the actual APKs made in the same build. Do not use official kmods.
           mkdir -p ../feed
           python3 - <<'PYTHON'
@@ -1019,7 +1181,7 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v6
         with:
-          name: BPI-R64-EM120R-GL-Unified-v1.5
+          name: BPI-R64-EM120-RM520N-Unified-v1.6
           path: firmware/
           if-no-files-found: error
           compression-level: 0
@@ -1042,7 +1204,7 @@ jobs:
       - name: Download firmware
         uses: actions/download-artifact@v7
         with:
-          name: BPI-R64-EM120R-GL-Unified-v1.5
+          name: BPI-R64-EM120-RM520N-Unified-v1.6
           path: firmware
       - name: Download APK repository
         uses: actions/download-artifact@v7
@@ -1086,6 +1248,6 @@ jobs:
             test "$(gh release view "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
             gh release upload "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --clobber firmware/*
           else
-            gh release create "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "BPI-R64 Unified v1.5 ($FEED_TAG)" --notes "OpenWrt 25.12.6 / EM120R-GL / RTL8852BE / B4 v1.90.1. B4 source: https://github.com/DanielLavrushin/b4/tree/v1.90.1. Signed APK feed: $FEED_URL. Source commit: $GITHUB_SHA. Install via LuCI or apk add; kernel changes require sysupgrade." firmware/*
+            gh release create "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "BPI-R64 Unified v1.6 ($FEED_TAG)" --notes "OpenWrt 25.12.6 / EM120R-GL native MBIM / RM520N-GLAP QModem-next vendor MHI / LTE-NR PCC/SCC / RTL8852BE / B4 v1.90.1. QModem upstream: https://github.com/FUjr/QModem/tree/cf4185da37e4b4c55d91508b359baaccb0ed8a86. B4 source: https://github.com/DanielLavrushin/b4/tree/v1.90.1. Signed APK feed: $FEED_URL. Source commit: $GITHUB_SHA. Install via LuCI or apk add; kernel changes require sysupgrade." firmware/*
           fi
           gh release edit "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
